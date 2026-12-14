@@ -55,8 +55,6 @@ func TestResetConnectionKeepsIdsUnique(t *testing.T) {
 
 	// The subscribed connection drops first and gets its address back.
 	require.NoError(t, pool.resetConnection(subscribed))
-	_, err = pool.pushAddress("addr")
-	require.NoError(t, err)
 	require.Len(t, pool.connections, 2)
 
 	// Then the spare drops. The address must keep its connection.
@@ -66,4 +64,54 @@ func TestResetConnectionKeepsIdsUnique(t *testing.T) {
 	require.NotNil(t, conn)
 
 	require.NotPanics(t, func() { pool.popAddress("addr") })
+}
+
+// TestResetConnectionSkipsDeadSpare checks that a reset moves the address to
+// the connection it dials. Offline, the spare dies with the subscribed
+// connection, and its reader still waits for cp.mu when the reset ends.
+func TestResetConnectionSkipsDeadSpare(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
+		},
+	))
+	t.Cleanup(srv.Close)
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	// pushAddress picks a free connection in map order, so one run can miss
+	// the dead spare by luck.
+	for range 30 {
+		ctx, cancel := context.WithCancel(context.Background())
+		pool, err := newConnectionPool(ctx, wsURL)
+		require.NoError(t, err)
+		subscribedId, err := pool.pushAddress("addr")
+		require.NoError(t, err)
+		require.NoError(t, pool.addConnection())
+
+		subscribed := pool.connections[subscribedId]
+		var spare *websocketConnection
+		for id, conn := range pool.connections {
+			if id != subscribedId {
+				spare = conn
+			}
+		}
+		require.NoError(t, spare.conn.NetConn().Close())
+		require.NoError(t, subscribed.conn.NetConn().Close())
+
+		require.NoError(t, pool.resetConnection(subscribed))
+		conn, ok := pool.getConnectionForAddress("addr")
+		require.True(t, ok)
+		require.NotEqual(t, spare.id, conn.id)
+		cancel()
+	}
 }

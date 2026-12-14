@@ -681,16 +681,6 @@ func (e *explorerSvc) trackWithWebsocket(ctx context.Context, connPool *connecti
 							return
 						}
 
-						if len(addr) > 0 {
-							if _, err := connPool.pushAddress(addr); err != nil {
-								go e.listeners.broadcast(clientlib.OnchainAddressEvent{
-									Error: fmt.Errorf(
-										"failed to resubscribe for address %s and "+
-											"resubscription is required: %w", addr, err,
-									)})
-								return
-							}
-						}
 						log.Debugf("explorer: connection %d restored", wsConn.id)
 						// Get rid of this go routine
 						return
