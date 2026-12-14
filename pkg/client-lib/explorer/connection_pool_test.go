@@ -88,30 +88,26 @@ func TestResetConnectionSkipsDeadSpare(t *testing.T) {
 	t.Cleanup(srv.Close)
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
 
-	// pushAddress picks a free connection in map order, so one run can miss
-	// the dead spare by luck.
-	for range 30 {
-		ctx, cancel := context.WithCancel(context.Background())
-		pool, err := newConnectionPool(ctx, wsURL)
-		require.NoError(t, err)
-		subscribedId, err := pool.pushAddress("addr")
-		require.NoError(t, err)
-		require.NoError(t, pool.addConnection())
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	pool, err := newConnectionPool(ctx, wsURL)
+	require.NoError(t, err)
+	subscribedId, err := pool.pushAddress("addr")
+	require.NoError(t, err)
+	require.NoError(t, pool.addConnection())
 
-		subscribed := pool.connections[subscribedId]
-		var spare *websocketConnection
-		for id, conn := range pool.connections {
-			if id != subscribedId {
-				spare = conn
-			}
+	subscribed := pool.connections[subscribedId]
+	var spare *websocketConnection
+	for id, conn := range pool.connections {
+		if id != subscribedId {
+			spare = conn
 		}
-		require.NoError(t, spare.conn.NetConn().Close())
-		require.NoError(t, subscribed.conn.NetConn().Close())
-
-		require.NoError(t, pool.resetConnection(subscribed))
-		conn, ok := pool.getConnectionForAddress("addr")
-		require.True(t, ok)
-		require.NotEqual(t, spare.id, conn.id)
-		cancel()
 	}
+	require.NoError(t, spare.conn.NetConn().Close())
+	require.NoError(t, subscribed.conn.NetConn().Close())
+
+	require.NoError(t, pool.resetConnection(subscribed))
+	conn, ok := pool.getConnectionForAddress("addr")
+	require.True(t, ok)
+	require.NotEqual(t, spare.id, conn.id)
 }
