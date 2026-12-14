@@ -78,8 +78,15 @@ func (cp *connectionPool) addConnection() error {
 	cp.mu.Lock()
 	defer cp.mu.Unlock()
 
+	_, err := cp.dialLocked()
+	return err
+}
+
+// dialLocked opens a new connection and adds it to the pool. The caller holds
+// cp.mu.
+func (cp *connectionPool) dialLocked() (*websocketConnection, error) {
 	if cp.noMoreConnections {
-		return fmt.Errorf("no more connections available")
+		return nil, fmt.Errorf("no more connections available")
 	}
 
 	// Exponential backoff parameters
@@ -107,14 +114,14 @@ func (cp *connectionPool) addConnection() error {
 				)
 				select {
 				case <-cp.ctx.Done():
-					return cp.ctx.Err()
+					return nil, cp.ctx.Err()
 				case <-time.After(delay):
 					delay = min(time.Duration(float64(delay)*multiplier), time.Minute)
 					continue
 				}
 			}
 			cp.noMoreConnections = true
-			return err
+			return nil, err
 		}
 		break
 	}
@@ -129,20 +136,32 @@ func (cp *connectionPool) addConnection() error {
 	cp.connections[connId] = wsConn
 	go func() { cp.newConnectionCh <- wsConn }()
 
-	return nil
+	return wsConn, nil
 }
 
-// resetConnection closes and removes the given connection from the pool, and adds a new one
+// resetConnection replaces a dead connection with a new one. In the same lock
+// hold it subscribes the dead connection's address on the new connection, so
+// the address cannot land on another dead connection that is still in the pool.
 func (cp *connectionPool) resetConnection(wsConn *websocketConnection) error {
 	cp.mu.Lock()
+	defer cp.mu.Unlock()
+
 	// nolint
 	wsConn.conn.Close()
+	address := wsConn.address.get()
 	delete(cp.connections, wsConn.id)
-	delete(cp.connectionsByAddress, wsConn.address.get())
+	delete(cp.connectionsByAddress, address)
 	cp.noMoreConnections = false
-	cp.mu.Unlock()
 
-	return cp.addConnection()
+	newConn, err := cp.dialLocked()
+	if err != nil {
+		return err
+	}
+	if address == "" {
+		return nil
+	}
+
+	return cp.subscribeLocked(newConn, address)
 }
 
 // pushAddress picks an available connection and uses it to subscribe for the given address.
@@ -165,24 +184,31 @@ func (cp *connectionPool) pushAddress(address string) (int, error) {
 		return -1, fmt.Errorf("no more connections available")
 	}
 
-	connId := conns[idx].id
-	conn := cp.connections[connId]
+	conn := conns[idx]
+	if err := cp.subscribeLocked(conn, address); err != nil {
+		return -1, err
+	}
 
-	// Subscribe for the address
+	return conn.id, nil
+}
+
+// subscribeLocked subscribes the given address on the given connection. The
+// caller holds cp.mu.
+func (cp *connectionPool) subscribeLocked(conn *websocketConnection, address string) error {
 	payload := map[string][]string{"track-addresses": {address}}
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
 	if err := conn.conn.WriteJSON(payload); err != nil {
-		return -1, fmt.Errorf(
+		return fmt.Errorf(
 			"failed to subscribe for %s on connection %d: %s",
 			address, conn.id, err,
 		)
 	}
 
-	cp.connectionsByAddress[address] = connId
-	cp.connections[connId].address.set(address)
+	cp.connectionsByAddress[address] = conn.id
+	conn.address.set(address)
 
-	return connId, nil
+	return nil
 }
 
 // popAddress removes the given address from its assigned connection in the pool.
