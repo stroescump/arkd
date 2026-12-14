@@ -77,7 +77,6 @@ func TestResetConnectionSkipsDeadSpare(t *testing.T) {
 			if err != nil {
 				return
 			}
-			defer conn.Close()
 			for {
 				if _, _, err := conn.ReadMessage(); err != nil {
 					return
